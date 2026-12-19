@@ -135,6 +135,12 @@ cleanup failures are reported by `stop()` and by waiters for that lifetime.
 - **Worker loss** may drop in-flight intermediate observations; proved recovery
   scopes preserve authoritative final outcomes and allow handle reconstruction.
 - **Retention limits** can yield expired observation cursors on replay (`events(after=...)`).
+- **Observation publishing** retries transient broker failures (timeouts, connection and
+  NATS errors): the batch stays queued, the handler keeps running, and the final flush
+  does not block the resource release. A publish whose acknowledgement was lost may be
+  repeated, so an intermediate event can appear twice. Only a full queue
+  (`max_queue_events`) raises `ObservationsUnavailableError` (a `ConnectionError`) into
+  the handler.
 - **Outages**: transport calls may fail; SuperJobs does not auto-resubmit. Retry
   reads on the same handle; uncertain submits reuse stable identifiers and scope
   (see [ADR 0005](adr/0005-broker-outage-retry-and-optional-stress.md)).
