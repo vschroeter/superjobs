@@ -24,6 +24,17 @@ from superjobs.transport.delivery import Delivery
 logger = logging.getLogger(__name__)
 
 
+class ObservationsUnavailableError(ConnectionError):
+    """The broker did not take a batch of observations; it stays queued for a retry."""
+
+
+def _transient(exception: BaseException) -> bool:
+    # Imported lazily: admission_execution imports this module.
+    from superjobs.jobs.admission_execution import TRANSIENT
+
+    return isinstance(exception, TRANSIENT)
+
+
 @dataclass(frozen=True, slots=True)
 class ObservationPolicy:
     batch_interval: float = 0.1
@@ -73,7 +84,10 @@ class _ObservationBatcher:
         self.events.append(event)
         self._wake.set()
         if len(self.events) >= self.policy.max_batch_events:
-            await self.flush()
+            try:
+                await self.flush()
+            except ObservationsUnavailableError:
+                pass  # queued; the background loop retries until the queue is full
 
     async def set_progress(self, progress: ProgressSnapshot) -> None:
         await self._raise_if_failed()
@@ -115,10 +129,15 @@ class _ObservationBatcher:
                 except TimeoutError:
                     pass
                 self._wake.clear()
-                if self.events:
-                    await self._flush_once(force=False)
-                elif self.progress is not None:
-                    await self._flush_once(force=False)
+                try:
+                    if self.events or self.progress is not None:
+                        await self._flush_once(force=False)
+                except ObservationsUnavailableError as error:
+                    logger.warning(
+                        "Observations for %s await broker recovery: %s",
+                        self.context.id,
+                        error.__cause__,
+                    )
         except asyncio.CancelledError:
             raise
         except BaseException as exception:
@@ -192,6 +211,9 @@ class _ObservationBatcher:
                 if progress_included:
                     self.progress = self.context.progress_snapshot
                     self._last_progress_flush = 0.0
+                if isinstance(exception, Exception) and _transient(exception):
+                    # A broker blip must not fail the handler; the batch is queued again.
+                    raise ObservationsUnavailableError(str(exception)) from exception
                 self._error = exception
                 raise
 
